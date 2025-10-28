@@ -1,0 +1,5 @@
+{
+  "name": "Gemini Text-to-Speech Reader",
+  "description": "A web application that uses Google's Gemini API to convert text into natural-sounding speech, similar to Speechify. Users can input text, select different voices, control playback speed, and see the currently spoken word highlighted.",
+  "requestFramePermissions": []
+}
