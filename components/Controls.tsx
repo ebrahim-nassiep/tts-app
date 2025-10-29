@@ -1,6 +1,5 @@
-
 import React from 'react';
-import { type VoiceOption, PlaybackState } from '../types';
+import { type VoiceOption, PlaybackState, ApiProvider } from '../types';
 
 interface ControlsProps {
     playbackState: PlaybackState;
@@ -14,6 +13,8 @@ interface ControlsProps {
     onVoiceChange: (voice: VoiceOption) => void;
     playbackSpeed: number;
     onSpeedChange: (speed: number) => void;
+    selectedProvider: ApiProvider;
+    onProviderChange: (provider: ApiProvider) => void;
 }
 
 const ControlButton: React.FC<{ onClick?: () => void; disabled?: boolean; children: React.ReactNode; className?: string, title: string }> = 
@@ -41,9 +42,12 @@ export const Controls: React.FC<ControlsProps> = ({
     onVoiceChange,
     playbackSpeed,
     onSpeedChange,
+    selectedProvider,
+    onProviderChange,
 }) => {
     const isPlaying = playbackState === PlaybackState.PLAYING;
     const isPaused = playbackState === PlaybackState.PAUSED;
+    const isIdle = playbackState === PlaybackState.IDLE;
 
     const handleVoiceChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
         const voice = voices.find(v => v.id === e.target.value);
@@ -56,12 +60,16 @@ export const Controls: React.FC<ControlsProps> = ({
         onSpeedChange(parseFloat(e.target.value));
     };
 
+    const handleProviderChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+        onProviderChange(e.target.value as ApiProvider);
+    };
+
     return (
         <div className="space-y-6">
             <div className="flex items-center justify-center space-x-4">
                 <ControlButton 
                     onClick={onStop} 
-                    disabled={playbackState === PlaybackState.IDLE || isLoading}
+                    disabled={isIdle || isLoading}
                     className="bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-200"
                     title="Stop and Clear Text"
                 >
@@ -92,12 +100,28 @@ export const Controls: React.FC<ControlsProps> = ({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
                  <div className="flex flex-col space-y-2">
+                    <label htmlFor="provider-select" className="text-sm font-medium text-gray-600 dark:text-gray-400">Provider</label>
+                    <select
+                        id="provider-select"
+                        value={selectedProvider}
+                        onChange={handleProviderChange}
+                        disabled={!isIdle}
+                        className="w-full bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg p-2 focus:ring-blue-500 focus:border-blue-500 transition"
+                    >
+                        {Object.values(ApiProvider).map((provider) => (
+                            <option key={provider} value={provider}>
+                                {provider}
+                            </option>
+                        ))}
+                    </select>
+                </div>
+                <div className="flex flex-col space-y-2">
                     <label htmlFor="voice-select" className="text-sm font-medium text-gray-600 dark:text-gray-400">Voice</label>
                     <select
                         id="voice-select"
-                        value={selectedVoice.id}
+                        value={selectedVoice?.id}
                         onChange={handleVoiceChange}
-                        disabled={isLoading || isPlaying || isPaused}
+                        disabled={!isIdle}
                         className="w-full bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg p-2 focus:ring-blue-500 focus:border-blue-500 transition"
                     >
                         {voices.map((voice) => (
@@ -108,7 +132,7 @@ export const Controls: React.FC<ControlsProps> = ({
                     </select>
                 </div>
 
-                <div className="flex flex-col space-y-2">
+                <div className="flex flex-col space-y-2 md:col-span-2">
                     <label htmlFor="speed-control" className="text-sm font-medium text-gray-600 dark:text-gray-400">Speed: {playbackSpeed.toFixed(1)}x</label>
                     <input
                         id="speed-control"

@@ -1,17 +1,19 @@
-
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import { Header } from './components/Header';
 import { Controls } from './components/Controls';
 import { TextViewer } from './components/TextViewer';
 import { TextAreaInput } from './components/TextAreaInput';
-import { generateSpeech } from './services/geminiService';
+import { generateSpeech as generateGeminiSpeech } from './services/geminiService';
+import { generateSpeech as generateOpenAISpeech } from './services/openaiService';
 import { decode, decodeAudioData } from './utils/audioUtils';
-import { type VoiceOption, PlaybackState } from './types';
-import { VOICES } from './constants';
+import { type VoiceOption, PlaybackState, ApiProvider } from './types';
+import { ALL_VOICES } from './constants';
 
 const App: React.FC = () => {
-    const [text, setText] = useState<string>("Welcome to the Gemini Text-to-Speech Reader. Paste any text here and press play to listen. You can change the voice and speed using the controls below.");
-    const [selectedVoice, setSelectedVoice] = useState<VoiceOption>(VOICES[0]);
+    const [text, setText] = useState<string>("Welcome to the multi-provider Text-to-Speech Reader. Select a provider, paste any text here, and press play to listen. You can change the voice and speed using the controls below.");
+    const [provider, setProvider] = useState<ApiProvider>(ApiProvider.GEMINI);
+    const [voices, setVoices] = useState<VoiceOption[]>(ALL_VOICES[ApiProvider.GEMINI]);
+    const [selectedVoice, setSelectedVoice] = useState<VoiceOption>(ALL_VOICES[ApiProvider.GEMINI][0]);
     const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
     const [playbackState, setPlaybackState] = useState<PlaybackState>(PlaybackState.IDLE);
     const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -21,19 +23,9 @@ const App: React.FC = () => {
     const audioContextRef = useRef<AudioContext | null>(null);
     const audioSourceRef = useRef<AudioBufferSourceNode | null>(null);
     const wordTimingsRef = useRef<number[]>([]);
-    // Fix: Use `ReturnType<typeof setTimeout>` for browser compatibility instead of `NodeJS.Timeout`.
     const highlightTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const playbackStartTimeRef = useRef<number>(0);
     const pausedTimeRef = useRef<number>(0);
-    
-    useEffect(() => {
-        return () => {
-            if (highlightTimeoutRef.current) {
-                clearTimeout(highlightTimeoutRef.current);
-            }
-            audioContextRef.current?.close();
-        };
-    }, []);
 
     const stopPlayback = useCallback((clearText: boolean = false) => {
         if (highlightTimeoutRef.current) {
@@ -41,13 +33,38 @@ const App: React.FC = () => {
         }
         if (audioSourceRef.current) {
             audioSourceRef.current.onended = null;
-            audioSourceRef.current.stop();
+            try {
+                audioSourceRef.current.stop();
+            } catch(e) {
+                console.warn("Audio source couldn't be stopped, it might have already finished.", e);
+            }
             audioSourceRef.current = null;
+        }
+        if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+            audioContextRef.current.close();
+            audioContextRef.current = null;
         }
         setCurrentWordIndex(-1);
         setPlaybackState(PlaybackState.IDLE);
         if(clearText) setText("");
     }, []);
+    
+    useEffect(() => {
+        return () => {
+            stopPlayback();
+        };
+    }, [stopPlayback]);
+
+    useEffect(() => {
+        const newVoices = ALL_VOICES[provider];
+        setVoices(newVoices);
+        setSelectedVoice(newVoices[0]);
+        // Stop playback if provider is changed
+        if (playbackState !== PlaybackState.IDLE) {
+            stopPlayback();
+        }
+    }, [provider, playbackState, stopPlayback]);
+
 
     const handlePlay = async () => {
         if (!text.trim()) {
@@ -55,21 +72,32 @@ const App: React.FC = () => {
             return;
         }
 
-        stopPlayback();
+        if (playbackState !== PlaybackState.IDLE) {
+           stopPlayback();
+        }
         setIsLoading(true);
         setError(null);
         setCurrentWordIndex(-1);
 
         try {
-            const base64Audio = await generateSpeech(text, selectedVoice.id);
-            if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
-                audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
+            let base64Audio: string;
+            if (provider === ApiProvider.GEMINI) {
+                base64Audio = await generateGeminiSpeech(text, selectedVoice.id);
+            } else {
+                base64Audio = await generateOpenAISpeech(text, selectedVoice.id);
             }
+
+            const requiredSampleRate = provider === ApiProvider.GEMINI ? 24000 : undefined;
+            audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: requiredSampleRate });
             
-            const audioBuffer = await decodeAudioData(
-                decode(base64Audio),
-                audioContextRef.current,
-            );
+            const decodedBytes = decode(base64Audio);
+            let audioBuffer: AudioBuffer;
+
+            if (provider === ApiProvider.GEMINI) {
+                audioBuffer = await decodeAudioData(decodedBytes, audioContextRef.current);
+            } else {
+                audioBuffer = await audioContextRef.current.decodeAudioData(decodedBytes.buffer);
+            }
             
             const words = text.split(/\s+/);
             const totalChars = words.join('').length;
@@ -87,8 +115,10 @@ const App: React.FC = () => {
             source.connect(audioContextRef.current.destination);
             
             source.onended = () => {
-                if (playbackState !== PlaybackState.PAUSED) {
-                    stopPlayback();
+                // Check if the audio finished naturally, not because of a pause
+                if (audioContextRef.current?.state !== 'suspended') {
+                    setPlaybackState(PlaybackState.IDLE);
+                    setCurrentWordIndex(-1);
                 }
             };
 
@@ -98,49 +128,38 @@ const App: React.FC = () => {
             pausedTimeRef.current = 0;
 
             setPlaybackState(PlaybackState.PLAYING);
-            scheduleHighlight(0);
+            scheduleHighlight();
 
         } catch (err) {
             console.error("Error generating or playing speech:", err);
-            setError("Failed to generate audio. Please check your connection and try again.");
+            setError(err instanceof Error ? err.message : "Failed to generate audio. Please check your connection and try again.");
             setPlaybackState(PlaybackState.IDLE);
         } finally {
             setIsLoading(false);
         }
     };
     
-    const scheduleHighlight = (startIndex: number) => {
-        const audioCtx = audioContextRef.current;
-        if (!audioCtx) return;
-
-        const elapsedTime = audioCtx.currentTime - playbackStartTimeRef.current + pausedTimeRef.current;
-
-        let nextWordIndex = wordTimingsRef.current.findIndex(time => (time / playbackSpeed) >= elapsedTime);
-
-        if (nextWordIndex === -1 && elapsedTime > 0) {
-            // we are at the end
+    const scheduleHighlight = () => {
+        if (audioContextRef.current?.state !== 'running' || !audioSourceRef.current) {
             return;
         }
-        
-        if(nextWordIndex === 0 && wordTimingsRef.current.length > 1 && elapsedTime > (wordTimingsRef.current[1] / playbackSpeed)) {
-             // Race condition where we are past the first word, but findIndex returns 0
-             // Let's find the correct index
-             for(let i = 1; i < wordTimingsRef.current.length; i++){
-                if((wordTimingsRef.current[i] / playbackSpeed) >= elapsedTime){
-                    nextWordIndex = i;
-                    break;
-                }
-             }
-        }
-        
-        if (nextWordIndex > 0 && (wordTimingsRef.current[nextWordIndex] / playbackSpeed) > elapsedTime) {
-            setCurrentWordIndex(nextWordIndex - 1);
-        } else {
-            setCurrentWordIndex(nextWordIndex);
+
+        const elapsedTime = audioContextRef.current.currentTime - playbackStartTimeRef.current + pausedTimeRef.current;
+        const adjustedTimings = wordTimingsRef.current.map(t => t / playbackSpeed);
+
+        let nextWordIndex = -1;
+        for (let i = 0; i < adjustedTimings.length; i++) {
+            if (adjustedTimings[i] >= elapsedTime) {
+                nextWordIndex = i;
+                break;
+            }
         }
 
-        if (nextWordIndex < wordTimingsRef.current.length) {
-            highlightTimeoutRef.current = setTimeout(() => scheduleHighlight(nextWordIndex), 50);
+        const currentIdx = nextWordIndex > 0 ? nextWordIndex - 1 : (nextWordIndex === -1 ? adjustedTimings.length -1 : 0);
+        setCurrentWordIndex(currentIdx);
+        
+        if (nextWordIndex !== -1) {
+            highlightTimeoutRef.current = setTimeout(scheduleHighlight, 50);
         }
     };
 
@@ -150,7 +169,7 @@ const App: React.FC = () => {
             audioContextRef.current.suspend().then(() => {
                 setPlaybackState(PlaybackState.PAUSED);
                 if (highlightTimeoutRef.current) clearTimeout(highlightTimeoutRef.current);
-                pausedTimeRef.current += audioContextRef.current!.currentTime - playbackStartTimeRef.current;
+                pausedTimeRef.current = audioContextRef.current!.currentTime - playbackStartTimeRef.current;
             });
         }
     };
@@ -160,7 +179,7 @@ const App: React.FC = () => {
             audioContextRef.current.resume().then(() => {
                 setPlaybackState(PlaybackState.PLAYING);
                 playbackStartTimeRef.current = audioContextRef.current!.currentTime;
-                scheduleHighlight(currentWordIndex);
+                scheduleHighlight();
             });
         }
     };
@@ -192,15 +211,17 @@ const App: React.FC = () => {
                         onPause={handlePause}
                         onResume={handleResume}
                         onStop={() => stopPlayback(true)}
-                        voices={VOICES}
+                        voices={voices}
                         selectedVoice={selectedVoice}
                         onVoiceChange={setSelectedVoice}
                         playbackSpeed={playbackSpeed}
                         onSpeedChange={handleSpeedChange}
+                        selectedProvider={provider}
+                        onProviderChange={setProvider}
                     />
                 </div>
                 <footer className="text-center mt-8 text-gray-500 dark:text-gray-400 text-sm">
-                    <p>Powered by Google Gemini API</p>
+                    <p>Powered by Google Gemini &amp; OpenAI</p>
                 </footer>
             </main>
         </div>
